@@ -1,5 +1,6 @@
 #!/bin/bash
 set -e
+set -o pipefail
 
 SINGLE_TRANSACTION_OPT=""
 if [[ "$USE_SINGLE_TRANSACTION" == "true" || "$USE_SINGLE_TRANSACTION" == "1" || "$USE_SINGLE_TRANSACTION" == "yes" ]]; then
@@ -22,17 +23,38 @@ if [[ "$BACKUP_BINLOG_POSITION" == "true" || "$BACKUP_BINLOG_POSITION" == "1" ||
     fi
 fi
 
+# Tables to skip, as "db.table" separated by spaces or commas.
+IGNORE_TABLE_OPTS=()
+for table in ${IGNORE_TABLES//,/ }; do
+    IGNORE_TABLE_OPTS+=("--ignore-table=$table")
+done
+
+# Writes to a temporary file first, so a failed dump never replaces the last good one.
+dump_database() {
+    local db="$1"
+    local opts=(--max_allowed_packet=1073741824 $SINGLE_TRANSACTION_OPT $NO_TABLESPACES_OPT $COLUMN_STATISTICS_OPT --routines --triggers --events $BINLOG_POSITION_OPT "${IGNORE_TABLE_OPTS[@]}" --host "$HOST" --port "$PORT" "-u$USER")
+
+    echo "running mysqldump ${opts[*]} $db > $db.sql.gz"
+    if mysqldump "${opts[@]}" "-p$PASSWORD" "$db" | gzip -c > "$db.sql.gz.partial"; then
+        mv "$db.sql.gz.partial" "$db.sql.gz"
+    else
+        rm -f "$db.sql.gz.partial"
+        echo "ERROR: dump of $db failed, $db.sql.gz was not updated"
+        return 1
+    fi
+}
+
 if [ -z "$DBNAME" ]
 then
     exec "$@"
 else
     if [ "$DBNAME" == "ALL" ]
     then
-        databases=`mysql --host=$HOST --port=$PORT -u$USER -p$PASSWORD -e "SHOW DATABASES;"`
+        failed=""
+        databases=$(mysql --host="$HOST" --port="$PORT" "-u$USER" "-p$PASSWORD" -e "SHOW DATABASES;")
         for db in $databases; do
             if [[ "$db" != "information_schema" ]] && [[ "$db" != "performance_schema" ]] && [[ "$db" != "mysql" ]] && [[ "$db" != "sys" ]] && [[ "$db" != "Database" ]] ; then
-                    echo "running mysqldump --max_allowed_packet=1073741824 $SINGLE_TRANSACTION_OPT $NO_TABLESPACES_OPT $COLUMN_STATISTICS_OPT --routines --triggers --events $BINLOG_POSITION_OPT --host $HOST --port $PORT -u$USER -p$PASSWORD $db > $db.sql"
-                    mysqldump --max_allowed_packet=1073741824 $SINGLE_TRANSACTION_OPT $NO_TABLESPACES_OPT $COLUMN_STATISTICS_OPT --routines --triggers --events $BINLOG_POSITION_OPT --host $HOST --port $PORT -u$USER -p$PASSWORD $db | gzip -c > $db.sql.gz
+                    dump_database "$db" || failed="$failed $db"
 
                     if [ -z "$SLEEP_DELAY" ]
                     then
@@ -44,9 +66,13 @@ else
             fi
         done
 
+        if [ -n "$failed" ]
+        then
+            echo "FAILED databases:$failed"
+            exit 1
+        fi
     else
-        echo "running mysqldump --max_allowed_packet=1073741824 $SINGLE_TRANSACTION_OPT $NO_TABLESPACES_OPT $COLUMN_STATISTICS_OPT --routines --triggers --events $BINLOG_POSITION_OPT --host $HOST --port $PORT -u$USER -p$PASSWORD $DBNAME > $DBNAME.sql"
-        exec mysqldump --max_allowed_packet=1073741824 $SINGLE_TRANSACTION_OPT $NO_TABLESPACES_OPT $COLUMN_STATISTICS_OPT --routines --triggers --events $BINLOG_POSITION_OPT --host $HOST --port $PORT -u$USER -p$PASSWORD $DBNAME | gzip -c > $DBNAME.sql.gz
-        echo "done"
+        dump_database "$DBNAME"
     fi
+    echo "done"
 fi
