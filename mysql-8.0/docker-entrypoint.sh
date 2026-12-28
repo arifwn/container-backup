@@ -29,10 +29,31 @@ for table in ${IGNORE_TABLES//,/ }; do
     IGNORE_TABLE_OPTS+=("--ignore-table=$table")
 done
 
+# A view whose tables are gone stops mysqldump before the remaining tables are saved.
+# Views hold no data, so list them here to be skipped.
+broken_views() {
+    local db="$1" view error
+    MYSQL_PWD="$PASSWORD" mysql --host="$HOST" --port="$PORT" "-u$USER" -N -B \
+        -e "SELECT table_name FROM information_schema.views WHERE table_schema = '$db'" |
+    while IFS= read -r view; do
+        [[ " ${IGNORE_TABLES//,/ } " == *" $db.$view "* ]] && continue
+        error=$(MYSQL_PWD="$PASSWORD" mysql --host="$HOST" --port="$PORT" "-u$USER" \
+            -e "SHOW FIELDS FROM \`$db\`.\`$view\`" < /dev/null 2>&1 > /dev/null) || true
+        [[ "$error" == *"ERROR 1356"* ]] && echo "$view"
+    done
+    return 0
+}
+
 # Writes to a temporary file first, so a failed dump never replaces the last good one.
 dump_database() {
-    local db="$1"
-    local opts=(--max_allowed_packet=1073741824 $SINGLE_TRANSACTION_OPT $NO_TABLESPACES_OPT $COLUMN_STATISTICS_OPT --routines --triggers --events $BINLOG_POSITION_OPT "${IGNORE_TABLE_OPTS[@]}" --host "$HOST" --port "$PORT" "-u$USER")
+    local db="$1" view
+    local view_opts=()
+    while IFS= read -r view; do
+        [ -z "$view" ] && continue
+        echo "WARNING: skipping broken view $db.$view"
+        view_opts+=("--ignore-table=$db.$view")
+    done <<< "$(broken_views "$db")"
+    local opts=(--max_allowed_packet=1073741824 $SINGLE_TRANSACTION_OPT $NO_TABLESPACES_OPT $COLUMN_STATISTICS_OPT --routines --triggers --events $BINLOG_POSITION_OPT "${IGNORE_TABLE_OPTS[@]}" "${view_opts[@]}" --host "$HOST" --port "$PORT" "-u$USER")
 
     echo "running mysqldump ${opts[*]} $db > $db.sql.gz"
     if mysqldump "${opts[@]}" "-p$PASSWORD" "$db" | gzip -c > "$db.sql.gz.partial"; then
@@ -53,7 +74,9 @@ else
         failed=""
         databases=$(mysql --host="$HOST" --port="$PORT" "-u$USER" "-p$PASSWORD" -e "SHOW DATABASES;")
         for db in $databases; do
-            if [[ "$db" != "information_schema" ]] && [[ "$db" != "performance_schema" ]] && [[ "$db" != "mysql" ]] && [[ "$db" != "sys" ]] && [[ "$db" != "Database" ]] ; then
+            if [[ " ${IGNORE_DATABASES//,/ } " == *" $db "* ]]; then
+                    echo "skipping database $db"
+            elif [[ "$db" != "information_schema" ]] && [[ "$db" != "performance_schema" ]] && [[ "$db" != "mysql" ]] && [[ "$db" != "sys" ]] && [[ "$db" != "Database" ]] ; then
                     dump_database "$db" || failed="$failed $db"
 
                     if [ -z "$SLEEP_DELAY" ]
